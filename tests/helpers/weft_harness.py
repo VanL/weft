@@ -1810,7 +1810,7 @@ class WeftTestHarness:
         target_path = getattr(target, "target_path", None)
         if target_path is None:
             target_path = getattr(target, "target", target)
-        if target_path is None:
+        if not isinstance(target_path, (str, Path)):
             return False
         return self._normalized_database_path(target_path) == database_path
 
