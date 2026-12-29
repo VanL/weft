@@ -7429,6 +7429,55 @@ def test_manager_cleanup_waits_for_active_child_launch_worker(
         pass
 
 
+def _remove_reaped_tree(path: Path) -> None:
+    # Windows can retain a process's working-directory handle briefly
+    # after exit. Keep the process assertions and require actual removal.
+    for delay in (0.02, 0.05, 0.1, 0.25, 0.5, 0):
+        try:
+            shutil.rmtree(path)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 32 or not delay:
+                raise
+            time.sleep(delay)
+
+
+@pytest.mark.parametrize(
+    ("code", "failures", "expected_calls"), [(32, 1, 2), (32, 10, 6), (5, 1, 1)]
+)
+def test_reaped_tree_retries_only_transient_sharing_violations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    failures: int,
+    expected_calls: int,
+) -> None:
+    class WindowsPermissionError(PermissionError):
+        winerror = code
+
+    path = tmp_path / "reaped"
+    path.mkdir()
+    remove = shutil.rmtree
+    calls = 0
+
+    def locked(target: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= failures:
+            raise WindowsPermissionError
+        remove(target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", locked)
+        if expected_calls > failures:
+            _remove_reaped_tree(path)
+            assert not path.exists()
+        else:
+            with pytest.raises(PermissionError):
+                _remove_reaped_tree(path)
+    assert calls == expected_calls
+
+
 def test_manager_late_child_launch_self_reaps_after_cleanup_deadline(  # noqa: C901 approved [TS-3.1] [RUFF-SUP-009] exception
     manager_setup: tuple[Manager, Callable[[str], Queue]],
     monkeypatch: pytest.MonkeyPatch,
@@ -7598,7 +7647,7 @@ def test_manager_late_child_launch_self_reaps_after_cleanup_deadline(  # noqa: C
                     psutil.Process(worker_pid).wait(timeout=2.0)
                 except psutil.NoSuchProcess:
                     pass
-            shutil.rmtree(locked_dir)
+            _remove_reaped_tree(locked_dir)
             if stop_thread is not None and stop_thread.is_alive():
                 assert stop_thread.ident is not None
                 frame = sys._current_frames().get(stop_thread.ident)
