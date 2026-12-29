@@ -807,3 +807,20 @@ its context in `finally` with `weft.commands.system.stop_system(context)` (or
 stops the Manager and the internal services; it removes the context directory
 only after that stop returns. See `weft/commands/system.py::stop_system` and
 `tests/helpers/weft_harness.py`.
+
+## 2026-12-29 Windows process exit before fixture removal
+
+The late-launch test called `Popen.kill()` after a zero-wait tree kill.
+On Windows a second termination can cache the exit code before the parent
+process handle signals. Both `poll()` and `wait()` can then return that
+cached value while the working directory remains locked. In a
+[Windows comparison](https://github.com/VanL/weft/actions/runs/52613377242),
+all seven sharing violations had an unsignaled parent and a signaled child.
+When a test owns the working directory, open kernel exit sources for the
+live processes before triggering termination and wait for each within the
+original deadline. Keep deletion strict. See
+`tests/core/test_manager.py::test_manager_late_child_launch_self_reaps_after_cleanup_deadline`.
+
+The process table can lag the kernel too. Preserve both observations within
+the same deadline. The [combined check](https://github.com/VanL/weft/actions/runs/52614522809)
+passed 400 Windows trials with a single directory removal attempt.
