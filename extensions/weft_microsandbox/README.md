@@ -15,10 +15,11 @@ Install with:
 uv add 'weft[microsandbox]'
 ```
 
-The current Microsandbox SDK supports Linux x86_64/aarch64 and macOS Apple
-Silicon. The SDK is Apache-2.0 licensed. A working local Microsandbox runtime
-is required for real execution; `weft spec validate --preflight --load-runner`
-checks the local runtime gate explicitly.
+This runner requires Microsandbox SDK 0.8.7 or later and uses the local
+provider for creation, inspection, control, and cleanup. The SDK supports
+Linux x86_64/aarch64 and macOS Apple Silicon. The SDK is Apache-2.0 licensed.
+Real execution requires a working local Microsandbox runtime. Check it with
+`weft spec validate --preflight --load-runner`.
 
 ## Tool Mode
 
@@ -94,6 +95,10 @@ resolved on the host.
 - persistent and interactive tasks are rejected.
 
 ## Current Limitations
+
+The SDK accepts whole virtual CPUs. Weft converts `cpu_percent` to a share of
+host CPUs and rounds down to stay within the limit. If the requested share
+is below one vCPU, Weft rejects the task before launch.
 
 Memory, CPU, and file-descriptor limits are passed to the Microsandbox SDK, but
 the runner does not yet map SDK OOM or metrics evidence to

@@ -154,10 +154,14 @@ def test_alias_routed_microsandbox_liveness_classifies_sdk_evidence(
             assert sandbox_id == "alias-sandbox"
             return Sandbox()
 
-        async def refresh(self) -> SimpleNamespace:
-            return SimpleNamespace(status=state)
+        async def info(self) -> dict[str, str | None]:
+            return {"status": state}
 
-    monkeypatch.setattr(_runtime, "_load_sdk", lambda: SimpleNamespace(Sandbox=Sandbox))
+    monkeypatch.setattr(
+        _runtime,
+        "_load_sdk",
+        lambda: SimpleNamespace(Sandbox=SimpleNamespace(local=lambda: Sandbox)),
+    )
     monkeypatch.setattr(liveness_registry, "_runtime_liveness_probes", {})
     liveness_registry.register_runtime_liveness_probe(
         "microsandbox", plugin_module._microsandbox_runtime_liveness

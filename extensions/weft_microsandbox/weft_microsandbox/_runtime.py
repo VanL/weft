@@ -65,7 +65,7 @@ class MicrosandboxRunSpec:
     timeout_seconds: float | None = None
     stdin_text: str | None = None
     memory_mb: int | None = None
-    cpus: float | None = None
+    cpus: int | None = None
     max_fds: int | None = None
     guest_dirs: tuple[str, ...] = ()
     copy_into_guest: tuple[FileCopyIntoGuest, ...] = ()
@@ -165,7 +165,7 @@ class MicrosandboxRuntime:
         sandbox = None
         sandbox_name = spec.name
         try:
-            sandbox = await sdk.Sandbox.create(
+            sandbox = await sdk.Sandbox.local().create(
                 spec.name,
                 image=spec.image,
                 network=_network_config(sdk, spec.network),
@@ -235,7 +235,7 @@ class MicrosandboxRuntime:
     async def _stop_async(self, sandbox_id: str, *, timeout: float) -> bool:
         sdk = _load_sdk()
         try:
-            handle = await sdk.Sandbox.get(sandbox_id)
+            handle = await sdk.Sandbox.local().get(sandbox_id)
             await handle.stop(timeout=timeout)
         except Exception:  # noqa: BLE001 approved [TS-3.1] [RUFF-SUP-317] exception
             logger.warning("Failed to stop Microsandbox")
@@ -243,11 +243,10 @@ class MicrosandboxRuntime:
         return True
 
     async def _kill_async(self, sandbox_id: str, *, timeout: float) -> bool:
-        del timeout
         sdk = _load_sdk()
         try:
-            handle = await sdk.Sandbox.get(sandbox_id)
-            await handle.kill()
+            handle = await sdk.Sandbox.local().get(sandbox_id)
+            await handle.kill(timeout=timeout)
         except Exception:  # noqa: BLE001 approved [TS-3.1] [RUFF-SUP-317] exception
             logger.warning("Failed to kill Microsandbox")
             return False
@@ -259,8 +258,8 @@ class MicrosandboxRuntime:
     ) -> MicrosandboxDescription | None:
         sdk = _load_sdk()
         try:
-            handle = await sdk.Sandbox.get(sandbox_id)
-            refreshed = await handle.refresh()
+            handle = await sdk.Sandbox.local().get(sandbox_id)
+            info = await handle.info()
         except Exception:  # noqa: BLE001 approved [TS-3.1] [RUFF-SUP-317] exception
             logger.warning("Failed to describe Microsandbox; treating it as missing")
             return MicrosandboxDescription(
@@ -269,38 +268,35 @@ class MicrosandboxRuntime:
                 metadata={},
             )
         metadata: dict[str, Any] = {
-            "sandbox_name": getattr(refreshed, "name", sandbox_id),
-            "created_at": getattr(refreshed, "created_at", None),
-            "updated_at": getattr(refreshed, "updated_at", None),
+            "sandbox_name": info["name"],
+            "created_at": info["created_at"],
+            "updated_at": info["updated_at"],
         }
-        config = getattr(refreshed, "config", None)
-        if callable(config):
-            try:
-                metadata["config"] = config()
-            except Exception:  # pragma: no cover - best-effort SDK metadata  # noqa: BLE001 approved [TS-3.1] [RUFF-SUP-292] exception
-                logger.warning("Failed to read Microsandbox configuration metadata")
+        try:
+            metadata["config"] = await handle.config()
+        except Exception:  # noqa: BLE001 approved [TS-3.1] [RUFF-SUP-292] exception
+            logger.warning("Failed to read Microsandbox configuration metadata")
         return MicrosandboxDescription(
             sandbox_id=sandbox_id,
-            state=str(getattr(refreshed, "status", "")) or None,
+            state=str(info["status"]),
             metadata=metadata,
         )
 
     async def _liveness_async(self, sandbox_id: str, *, timeout: float) -> str:
         sdk = _load_sdk()
 
-        async def _refresh() -> Any:
-            handle = await sdk.Sandbox.get(sandbox_id)
-            return await handle.refresh()
+        async def _status() -> str:
+            handle = await sdk.Sandbox.local().get(sandbox_id)
+            return str((await handle.info())["status"])
 
         try:
-            refreshed = await asyncio.wait_for(_refresh(), timeout=timeout)
+            state = await asyncio.wait_for(_status(), timeout=timeout)
         except Exception as exc:
             not_found_error = getattr(sdk, "SandboxNotFoundError", None)
             if isinstance(not_found_error, type) and isinstance(exc, not_found_error):
                 return "stale"
             raise
 
-        state = str(getattr(refreshed, "status", "")).strip().lower()
         if state == "running":
             return "live"
         if state in {
@@ -458,7 +454,9 @@ async def _exec_with_cancel(
             cwd=spec.cwd,
             env=dict(spec.env),
             timeout=spec.timeout_seconds,
-            stdin=spec.stdin_text,
+            stdin=spec.stdin_text.encode("utf-8")
+            if spec.stdin_text is not None
+            else None,
             rlimits=_rlimits(sdk, spec),
         )
     )
@@ -498,7 +496,7 @@ async def _cleanup_sandbox(sdk: Any, sandbox: Any, name: str) -> None:
     except Exception:  # noqa: BLE001 approved [TS-3.1] [RUFF-SUP-290] exception
         logger.warning("Failed to stop Microsandbox during cleanup")
     try:
-        await sdk.Sandbox.remove(name)
+        await sdk.Sandbox.local().remove(name)
     except Exception:  # noqa: BLE001 approved [TS-3.1] [RUFF-SUP-290] exception
         logger.warning("Failed to remove Microsandbox during cleanup")
 

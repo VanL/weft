@@ -122,6 +122,9 @@ def test_adapter_calls_bind_to_installed_sdk(
 ) -> None:
     """Check consumed calls [AR-5] without launching the external runtime."""
     sdk = _sdk()
+    # Public SDK proxies accept *args/**kwargs. Bind against the actual
+    # native methods they forward to so a removed method or keyword fails.
+    native = sdk._microsandbox
     checked: set[str] = set()
 
     def binding_call(
@@ -134,18 +137,22 @@ def test_adapter_calls_bind_to_installed_sdk(
         async def call(*args: Any, **kwargs: Any) -> Any:
             positional = (object(), *args) if instance else args
             inspect.signature(function).bind(*positional, **kwargs)
+            if name == "exec":
+                assert kwargs["stdin"] == b"input"
+            if name == "kill":
+                assert kwargs["timeout"] == 1.5
             checked.add(name)
             return result
 
         return call
 
     fs = SimpleNamespace(
-        mkdir=binding_call("mkdir", sdk.SandboxFsOps.mkdir, instance=True),
+        mkdir=binding_call("mkdir", native.SandboxFsOps.mkdir, instance=True),
         copy_from_host=binding_call(
-            "copy_from_host", sdk.SandboxFsOps.copy_from_host, instance=True
+            "copy_from_host", native.SandboxFsOps.copy_from_host, instance=True
         ),
         copy_to_host=binding_call(
-            "copy_to_host", sdk.SandboxFsOps.copy_to_host, instance=True
+            "copy_to_host", native.SandboxFsOps.copy_to_host, instance=True
         ),
     )
     sandbox = SimpleNamespace(
@@ -153,29 +160,38 @@ def test_adapter_calls_bind_to_installed_sdk(
         fs=fs,
         exec=binding_call(
             "exec",
-            sdk.Sandbox.exec,
+            native.Sandbox.exec,
             SimpleNamespace(exit_code=0, stdout_text="sdk-contract", stderr_text=""),
             instance=True,
         ),
-        stop=binding_call("sandbox_stop", sdk.Sandbox.stop, instance=True),
+        stop=binding_call("sandbox_stop", native.Sandbox.stop, instance=True),
     )
     handle = SimpleNamespace(
-        stop=binding_call("handle_stop", sdk.SandboxHandle.stop, instance=True),
-        kill=binding_call("kill", sdk.SandboxHandle.kill, instance=True),
-        refresh=binding_call(
-            "refresh",
-            sdk.SandboxHandle.refresh,
-            SimpleNamespace(name="sdk-contract", status="running"),
+        stop=binding_call("handle_stop", native.Sandbox.stop, instance=True),
+        kill=binding_call("kill", native.Sandbox.kill, instance=True),
+        info=binding_call(
+            "info",
+            native.Sandbox.info,
+            {
+                "name": "sdk-contract",
+                "status": sdk.SandboxStatus.RUNNING,
+                "created_at": None,
+                "updated_at": None,
+            },
             instance=True,
+        ),
+        config=binding_call(
+            "config", native.Sandbox.config, {"kind": "local"}, instance=True
         ),
     )
 
+    local = SimpleNamespace(
+        create=binding_call("create", native.Sandboxes.create, sandbox, instance=True),
+        get=binding_call("get", native.Sandboxes.get, handle, instance=True),
+        remove=binding_call("remove", native.Sandboxes.remove, instance=True),
+    )
     proxy = SimpleNamespace(
-        Sandbox=SimpleNamespace(
-            create=binding_call("create", sdk.Sandbox.create, sandbox),
-            get=binding_call("get", sdk.Sandbox.get, handle),
-            remove=binding_call("remove", sdk.Sandbox.remove),
-        ),
+        Sandbox=SimpleNamespace(local=lambda: local),
         Network=sdk.Network,
         Volume=sdk.Volume,
         Rlimit=sdk.Rlimit,
@@ -208,7 +224,7 @@ def test_adapter_calls_bind_to_installed_sdk(
             timeout_seconds=1.0,
             stdin_text="input",
             memory_mb=128,
-            cpus=0.5,
+            cpus=1,
             max_fds=64,
             guest_dirs=("/scratch",),
             copy_into_guest=(FileCopyIntoGuest(str(source), "/scratch/input.txt"),),
@@ -219,10 +235,12 @@ def test_adapter_calls_bind_to_installed_sdk(
     assert result.exit_code == 0
     assert result.stdout == "sdk-contract"
     assert runtime.stop("sdk-contract", timeout=1.0)
-    assert runtime.kill("sdk-contract")
+    assert runtime.kill("sdk-contract", timeout=1.5)
     description = runtime.describe("sdk-contract")
     assert description is not None
     assert description.state == "running"
+    assert description.metadata["config"] == {"kind": "local"}
+    assert runtime.liveness("sdk-contract", timeout=1.0) == "live"
     runtime.check_preflight()
     # Cleanup and control calls can swallow SDK errors. Require successful binding.
     expected_calls = {
@@ -233,7 +251,8 @@ def test_adapter_calls_bind_to_installed_sdk(
         "sandbox_stop",
         "handle_stop",
         "kill",
-        "refresh",
+        "info",
+        "config",
         "mkdir",
         "copy_from_host",
         "copy_to_host",
@@ -282,7 +301,9 @@ def test_run_and_stop_use_requested_name_when_sdk_name_is_awaitable(
         def none() -> object:
             return object()
 
-    sdk = SimpleNamespace(Sandbox=SandboxAPI, Network=Network)
+    sdk = SimpleNamespace(
+        Sandbox=SimpleNamespace(local=lambda: SandboxAPI), Network=Network
+    )
     monkeypatch.setattr(_runtime, "_load_sdk", lambda: sdk)
     started: list[_runtime.MicrosandboxStarted] = []
     runtime = MicrosandboxRuntime()
@@ -329,7 +350,7 @@ def test_stop_reports_adapter_failure_and_returns_false(
             return Handle()
 
     class SDK:
-        Sandbox = SandboxAPI
+        Sandbox = SimpleNamespace(local=lambda: SandboxAPI)
 
     monkeypatch.setattr(_runtime, "_load_sdk", lambda: SDK())
     caplog.set_level(logging.WARNING, logger="weft_microsandbox._runtime")
@@ -357,7 +378,7 @@ def test_kill_reports_adapter_lookup_failure_and_returns_false(
             raise ValueError("sensitive kill lookup failure")
 
     class SDK:
-        Sandbox = SandboxAPI
+        Sandbox = SimpleNamespace(local=lambda: SandboxAPI)
 
     monkeypatch.setattr(_runtime, "_load_sdk", lambda: SDK())
     caplog.set_level(logging.WARNING, logger="weft_microsandbox._runtime")
@@ -380,8 +401,8 @@ def test_describe_reports_adapter_failure_and_returns_missing(
 ) -> None:
     class Handle:
         @staticmethod
-        async def refresh() -> object:
-            raise OSError("sensitive FFI refresh failure")
+        async def info() -> object:
+            raise OSError("sensitive FFI info failure")
 
     class SandboxAPI:
         @staticmethod
@@ -390,7 +411,7 @@ def test_describe_reports_adapter_failure_and_returns_missing(
             return Handle()
 
     class SDK:
-        Sandbox = SandboxAPI
+        Sandbox = SimpleNamespace(local=lambda: SandboxAPI)
 
     monkeypatch.setattr(_runtime, "_load_sdk", lambda: SDK())
     caplog.set_level(logging.WARNING, logger="weft_microsandbox._runtime")
@@ -414,20 +435,19 @@ def test_describe_reports_optional_configuration_failure(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    class Refreshed:
-        name = "sandbox-name"
-        status = "running"
-        created_at = "created"
-        updated_at = "updated"
-
-        @staticmethod
-        def config() -> object:
-            raise RuntimeError("sensitive configuration failure")
-
     class Handle:
         @staticmethod
-        async def refresh() -> Refreshed:
-            return Refreshed()
+        async def info() -> dict[str, str]:
+            return {
+                "name": "sandbox-name",
+                "status": "running",
+                "created_at": "created",
+                "updated_at": "updated",
+            }
+
+        @staticmethod
+        async def config() -> object:
+            raise RuntimeError("sensitive configuration failure")
 
     class SandboxAPI:
         @staticmethod
@@ -436,7 +456,7 @@ def test_describe_reports_optional_configuration_failure(
             return Handle()
 
     class SDK:
-        Sandbox = SandboxAPI
+        Sandbox = SimpleNamespace(local=lambda: SandboxAPI)
 
     monkeypatch.setattr(_runtime, "_load_sdk", lambda: SDK())
     caplog.set_level(logging.WARNING, logger="weft_microsandbox._runtime")
@@ -475,14 +495,10 @@ def test_liveness_maps_runtime_status_with_cooperative_budget(
 ) -> None:
     observed_budgets: list[float] = []
 
-    class Refreshed:
-        def __init__(self, refreshed_status: str) -> None:
-            self.status = refreshed_status
-
     class Handle:
         @staticmethod
-        async def refresh() -> Refreshed:
-            return Refreshed(status)
+        async def info() -> dict[str, str]:
+            return {"status": status}
 
     class SandboxAPI:
         @staticmethod
@@ -491,7 +507,7 @@ def test_liveness_maps_runtime_status_with_cooperative_budget(
             return Handle()
 
     class SDK:
-        Sandbox = SandboxAPI
+        Sandbox = SimpleNamespace(local=lambda: SandboxAPI)
 
     original_wait_for = asyncio.wait_for
 
@@ -528,7 +544,7 @@ def test_liveness_distinguishes_missing_runtime_from_query_failure(
         "SDK",
         (),
         {
-            "Sandbox": SandboxAPI,
+            "Sandbox": SimpleNamespace(local=lambda: SandboxAPI),
             "SandboxNotFoundError": SandboxNotFoundError,
         },
     )()
@@ -552,7 +568,7 @@ def test_liveness_timeout_is_an_incomplete_attempt(
             return object()
 
     class SDK:
-        Sandbox = SandboxAPI
+        Sandbox = SimpleNamespace(local=lambda: SandboxAPI)
 
     async def time_out(awaitable: Coroutine[Any, Any, Any], timeout: float) -> Any:
         assert timeout == 0.75
@@ -1042,7 +1058,7 @@ def test_cleanup_sandbox_reports_each_failure_and_continues(
             raise RuntimeError("sensitive remove failure")
 
     class SDK:
-        Sandbox = SandboxAPI
+        Sandbox = SimpleNamespace(local=lambda: SandboxAPI)
 
     caplog.set_level(logging.WARNING, logger="weft_microsandbox._runtime")
 
@@ -1084,7 +1100,7 @@ def test_run_raises_runtime_error_when_copy_back_fails_after_zero_exit(
             return None
 
     sdk = SimpleNamespace(
-        Sandbox=SandboxAPI,
+        Sandbox=SimpleNamespace(local=lambda: SandboxAPI),
         Network=SimpleNamespace(none=lambda: object()),
         ExecTimeoutError=TimeoutError,
     )
@@ -1141,7 +1157,7 @@ def test_run_preserves_nonzero_guest_failure_when_copy_back_fails(
             return None
 
     sdk = SimpleNamespace(
-        Sandbox=SandboxAPI,
+        Sandbox=SimpleNamespace(local=lambda: SandboxAPI),
         Network=SimpleNamespace(none=lambda: object()),
         ExecTimeoutError=TimeoutError,
     )

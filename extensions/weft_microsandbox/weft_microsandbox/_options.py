@@ -63,7 +63,7 @@ class MicrosandboxOptions:
     env: Mapping[str, str]
     working_dir: str | None
     memory_mb: int | None
-    cpus: float | None
+    cpus: int | None
     max_fds: int | None
 
     @property
@@ -344,11 +344,18 @@ def _limit_int(limits: Any | None, name: str) -> int | None:
     return None
 
 
-def _cpu_count_from_percent(cpu_percent: int | None) -> float | None:
+def _cpu_count_from_percent(cpu_percent: int | None) -> int | None:
     if cpu_percent is None:
         return None
     host_cpus = max(os.cpu_count() or 1, 1)
-    return max((cpu_percent / 100.0) * host_cpus, 0.01)
+    # The SDK accepts only whole vCPUs. Never round above the requested limit.
+    cpus = cpu_percent * host_cpus // 100
+    if cpus < 1:
+        raise ValueError(
+            f"Microsandbox spec.limits.cpu_percent={cpu_percent} allows less than one vCPU "
+            f"on this host ({host_cpus} CPUs)"
+        )
+    return cpus
 
 
 __all__ = [

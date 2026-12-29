@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import replace
 
@@ -43,7 +44,9 @@ def test_real_microsandbox_prints_hello() -> None:
         MicrosandboxRunSpec(
             name="weft-smoke-hello",
             image=_image(),
-            command=("python", "-c", "print('hello')"),
+            command=("python", "-c", "import sys; print(sys.stdin.read())"),
+            stdin_text="hello",
+            cpus=1,
             env={},
             cwd="/",
             network="none",
@@ -54,6 +57,34 @@ def test_real_microsandbox_prints_hello() -> None:
 
     assert result.exit_code == 0
     assert result.stdout.strip() == "hello"
+
+
+@pytest.mark.parametrize("control", ["stop", "kill"])
+def test_real_microsandbox_inspects_and_controls_local_vm(control: str) -> None:
+    runtime = _runtime_or_skip()
+    sdk = pytest.importorskip("microsandbox")
+    name = f"weft-smoke-control-{control}"
+
+    async def exercise() -> None:
+        local = sdk.Sandbox.local()
+        sandbox = await local.create(
+            name, image=_image(), network=sdk.Network.none(), replace=True
+        )
+        try:
+            assert await asyncio.to_thread(runtime.liveness, name, timeout=5) == "live"
+            description = await asyncio.to_thread(runtime.describe, name)
+            assert description is not None
+            assert description.state == "running"
+            assert description.metadata["sandbox_name"] == name
+            assert description.metadata["config"]["kind"] == "local"
+            operation = runtime.stop if control == "stop" else runtime.kill
+            assert await asyncio.to_thread(operation, name, timeout=5)
+            assert await asyncio.to_thread(runtime.liveness, name, timeout=5) == "stale"
+        finally:
+            await sandbox.stop(timeout=5)
+            await local.remove(name)
+
+    asyncio.run(exercise())
 
 
 def test_real_microsandbox_network_none_blocks_outbound_socket() -> None:

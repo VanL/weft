@@ -223,3 +223,31 @@ def test_payload_parser_rejects_non_object_sections_as_value_error(
     assert type(exc_info.value) is ValueError
     assert str(exc_info.value) == message
     assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("percent", "expected"), [(None, None), (13, 1), (50, 4), (99, 7), (100, 8)]
+)
+def test_cpu_limit_uses_whole_virtual_processors(
+    monkeypatch: pytest.MonkeyPatch, percent: int | None, expected: int | None
+) -> None:
+    monkeypatch.setattr("weft_microsandbox._options.os.cpu_count", lambda: 8)
+    payload = _command_payload()
+    spec = payload["spec"]
+    assert isinstance(spec, dict)
+    spec["limits"] = {"cpu_percent": percent}
+    cpus = parse_options_from_payload(payload).cpus
+    assert cpus == expected
+    assert cpus is None or isinstance(cpus, int)
+
+
+def test_cpu_limit_below_one_virtual_processor_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("weft_microsandbox._options.os.cpu_count", lambda: 8)
+    payload = _command_payload()
+    spec = payload["spec"]
+    assert isinstance(spec, dict)
+    spec["limits"] = {"cpu_percent": 12}
+    with pytest.raises(ValueError, match="less than one vCPU"):
+        parse_options_from_payload(payload)

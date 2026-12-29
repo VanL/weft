@@ -486,7 +486,7 @@ def test_agent_runner_copy_back_error_surfaces_on_zero_exit_and_preserves_nonzer
             return None
 
     sdk = SimpleNamespace(
-        Sandbox=SandboxAPI,
+        Sandbox=SimpleNamespace(local=lambda: SandboxAPI),
         Network=SimpleNamespace(none=lambda: object(), allow_all=lambda: object()),
         ExecTimeoutError=TimeoutError,
         MicrosandboxError=RuntimeError,
